@@ -28,7 +28,36 @@ public static class Program {
             bool ok=actual.SequenceEqual(baseLut)&&r[128]>baseLut[128]&&r.Skip(256).SequenceEqual(baseLut.Skip(256))&&Enumerable.Range(0,3).All(c=>Enumerable.Range(1,255).All(i=>r[c*256+i]>=r[c*256+i-1]));
             var bright=new ColorProfile();bright.Brightness=[140,140,140];var b40=bright.Ramp(baseLut);bright.Brightness=[160,160,160];var b60=bright.Ramp(baseLut);ok &= b40[128]>baseLut[128]&&b60[128]>b40[128]&&b60[255]==65535&&b60[0]==0;ok &= MainWindow.ParseKey("F4",out var m,out var v)&&m==0&&v==0x73&&MainWindow.ParseKey("Ctrl+Alt+F9",out m,out v)&&m==3&&!MainWindow.ParseKey("A",out _,out _);ok &= new Settings{Bindings=[]}.EffectiveBindings().Count==0;var snap=new ColorProfile{Gamma=[1.2,.9,1.3],Brightness=[120,130,110],Contrast=[90,110,100],Gain=[95,100,105],Vibrance=65,Hue=12};var stored=new HotkeyBinding("F4","Profile","TEST",0,snap.Copy(),"游戏");snap.Gamma[0]=1.7;snap.Brightness[1]=60;var round=JsonSerializer.Deserialize<HotkeyBinding>(JsonSerializer.Serialize(stored));ok &= round?.Profile?.Valid()==true&&round.Profile.Gamma.SequenceEqual(new[]{1.2,.9,1.3})&&round.Profile.Brightness.SequenceEqual(new double[]{120,130,110})&&round.Profile.Contrast.SequenceEqual(new double[]{90,110,100})&&round.Profile.Gain.SequenceEqual(new double[]{95,100,105})&&round.Profile.Vibrance==65&&round.Profile.Hue==12&&round.Target=="TEST";File.WriteAllText(args[1],ok?"PASS: identity, gamma, RGB isolation, monotonic LUT, brightness +40/+60, F4 and combo parsing, clear bindings, full profile serialization and snapshot isolation":"FAIL");return;
         }
-        var app=new Application();app.Run(new MainWindow());
+        const string instanceName = @"Local\MultiGamma.Desktop";
+        using var activate = new System.Threading.EventWaitHandle(
+            false, System.Threading.EventResetMode.AutoReset, instanceName + ".Activate");
+        using var instance = new System.Threading.Mutex(true, instanceName, out bool firstInstance);
+        if (!firstInstance)
+        {
+            activate.Set();
+            return;
+        }
+
+        try
+        {
+            var app = new Application();
+            var window = new MainWindow();
+            var activation = System.Threading.ThreadPool.RegisterWaitForSingleObject(
+                activate, (_, _) => window.Dispatcher.BeginInvoke(new Action(window.ShowWindow)),
+                null, System.Threading.Timeout.Infinite, executeOnlyOnce: false);
+            try
+            {
+                app.Run(window);
+            }
+            finally
+            {
+                activation.Unregister(null);
+            }
+        }
+        finally
+        {
+            instance.ReleaseMutex();
+        }
     }
 }
 internal sealed record Snapshot(MonitorInfo Monitor,ushort[]? Ramp,int? Dvc,int? Hue);
@@ -314,7 +343,7 @@ internal sealed class MainWindow : Window {
         menu.Items.Add("退出（恢复原始色彩）",null,(_,_)=>Dispatcher.Invoke(()=>{exiting=true;Close();}));
         tray.ContextMenuStrip=menu;tray.DoubleClick+=(_,_)=>Dispatcher.Invoke(ShowWindow);
     }
-    void ShowWindow(){Show();WindowState=WindowState.Normal;Activate();}
+    internal void ShowWindow(){Show();WindowState=WindowState.Normal;Activate();}
     void HideToTray(){CancelPreview();SetupTray();Hide();}
     static readonly (string Id,string Label)[] Actions=[
         ("Profile","捕获完整色彩效果"),
