@@ -62,55 +62,90 @@ public static class Program {
 }
 internal sealed record Snapshot(MonitorInfo Monitor,ushort[]? Ramp,int? Dvc,int? Hue);
 internal sealed class MainWindow : Window {
-    static readonly Uri AppIconUri = new("pack://application:,,,/MultiGamma.ico");
+    static readonly Uri AppIconUri = new("pack://application:,,,/MultiGamma;component/MultiGamma.ico");
     System.Drawing.Icon? trayIcon;
     readonly NvBackend nv=new(); readonly Settings settings=Settings.Read();
     List<MonitorInfo> monitors=new(); readonly Dictionary<string,ColorProfile> drafts=new(); readonly Dictionary<string,ColorProfile> applied=new();
     readonly Dictionary<string,Snapshot> original=new(); Dictionary<string,Snapshot>? pending;
-    readonly ListBox list=new(); readonly StackPanel controls=new(); readonly TextBlock title=new(),status=new(),detail=new(),countdown=new();
-    readonly Button restore=new(); readonly ComboBox channel=new();
-    readonly Border swatches=new(); readonly string journal=Path.Combine(Settings.Folder,"recovery.json");
+    sealed class MainView {
+        public readonly ListBox Displays = new();
+        public readonly StackPanel Controls = new();
+        public readonly TextBlock Title = new(), Status = new(), Detail = new();
+        public readonly ComboBox Channel = new();
+    }
+    MainView? view;
+    int selectedIndex = -1;
+    int channelIndex;
+    string statusText = "";
+    string StatusText {
+        get => statusText;
+        set {
+            statusText = value;
+            if (view is { } current) current.Status.Text = value;
+        }
+    }
+    readonly string journal=Path.Combine(Settings.Folder,"recovery.json");
     bool building; HwndSource? source; readonly Dictionary<int,HotkeyBinding> registered=new(); bool exiting; System.Windows.Forms.NotifyIcon? tray;
     static Brush B(string hex)=>new SolidColorBrush((Color)ColorConverter.ConvertFromString(hex));
     static readonly Brush Bg=B("#10151D"),Panel=B("#19212C"),Line=B("#313E4E"),White=B("#F0F5FA"),Muted=B("#A8B7C7"),Accent=B("#78CFE1");
-    MonitorInfo? Selected=>list.SelectedItem as MonitorInfo;
+    MonitorInfo? Selected => selectedIndex >= 0 && selectedIndex < monitors.Count ? monitors[selectedIndex] : null;
     public MainWindow(){
         Title="MultiGamma · 多屏色彩控制";Width=1000;Height=780;MinWidth=860;MinHeight=640;Background=Bg;Foreground=White;FontFamily=new FontFamily("Microsoft YaHei UI");
         WindowStartupLocation=WindowStartupLocation.CenterScreen;
         Icon = BitmapFrame.Create(AppIconUri);
+        SourceInitialized+=(_,_)=>{source=(HwndSource)PresentationSource.FromVisual(this);source.AddHook(WndProc);if(!RegisterKeys(settings))StatusText="快捷键未注册：存在冲突，请打开快捷键设置。";};
+        Closing+=(_,e)=>{if(!exiting){e.Cancel=true;HideToTray();return;}CancelPreview();if(!RestoreAll()&&MessageBox.Show("部分屏幕未能恢复。仍要退出吗？","MultiGamma",MessageBoxButton.YesNo,MessageBoxImage.Warning)!=MessageBoxResult.Yes){e.Cancel=true;exiting=false;}}; StateChanged+=(_,_)=>{if(WindowState==WindowState.Minimized)HideToTray();};
+        Closed+=(_,_)=>{Unregister();source?.RemoveHook(WndProc);if(tray!=null){tray.Visible=false;tray.Dispose();}trayIcon?.Dispose();};
+        Refresh();
+        BuildView();
+        Loaded+=(_,_)=>{SetupTray();CheckRecovery();};
+    }
+    void BuildView(){
+        var current = new MainView();
+        view = current;
+        var list = current.Displays;
+        var title = current.Title;
+        var detail = current.Detail;
+        var channel = current.Channel;
+        var status = current.Status;
+        status.Text = StatusText;
         var root=new DockPanel{Margin=new Thickness(24)};Content=root;
         var heading=new StackPanel{Margin=new Thickness(0,0,0,18)};
         heading.Children.Add(T("MultiGamma",30,true));heading.Children.Add(T("多屏幕色彩控制  /  SDR 调色原型",13,false,Muted));DockPanel.SetDock(heading,Dock.Top);root.Children.Add(heading);
         var footer=new StackPanel{Margin=new Thickness(0,16,0,0)};
         status.Foreground=Accent;status.TextWrapping=TextWrapping.Wrap;status.FontSize=13;footer.Children.Add(status);
-        countdown.Foreground=B("#F4C17C");countdown.FontSize=14;footer.Children.Add(countdown);
         var actions=new WrapPanel{Margin=new Thickness(0,10,0,0)};footer.Children.Add(actions);
-        Configure(restore,"恢复全部",()=>RestoreAll());
-        actions.Children.Add(restore);actions.Children.Add(Button("应用当前配置",()=>{if(Selected is MonitorInfo m)CommitProfile(m,Draft(m).Copy(),"应用",true);}));
+        actions.Children.Add(Button("恢复全部",()=>RestoreAll()));actions.Children.Add(Button("应用当前配置",()=>{if(Selected is MonitorInfo m)CommitProfile(m,Draft(m).Copy(),"应用",true);}));
         actions.Children.Add(Button("保存配置",SaveProfile));actions.Children.Add(Button("绑定当前效果",BindCurrentEffect));actions.Children.Add(Button("快捷键",HotkeyDialog));actions.Children.Add(Button("刷新显示器",Refresh));actions.Children.Add(Button("后台运行",HideToTray));
         DockPanel.SetDock(footer,Dock.Bottom);root.Children.Add(footer);
         var columns=new Grid();columns.ColumnDefinitions.Add(new ColumnDefinition{Width=new GridLength(275)});columns.ColumnDefinitions.Add(new ColumnDefinition{Width=new GridLength(16)});columns.ColumnDefinitions.Add(new ColumnDefinition());
         root.Children.Add(columns);
         var left=new StackPanel();left.Children.Add(T("显示器",18,true));left.Children.Add(T("选择独立输出设备",12,false,Muted));
-        list.Background=Panel;list.Foreground=White;list.BorderBrush=Line;list.Margin=new Thickness(0,12,0,12);list.SelectionChanged+=(_,_)=>{if(queuedMonitor!=null)Debounced(null,EventArgs.Empty);if(pending!=null)CancelPreview();Render();};
+        list.Background=Panel;list.Foreground=White;list.BorderBrush=Line;list.Margin=new Thickness(0,12,0,12);
         left.Children.Add(list);left.Children.Add(Button("识别当前显示器",Identify));left.Children.Add(T("滑块与快捷键实时调色。点击恢复全部返回原始状态。关闭窗口仅隐藏到托盘，真正退出时恢复色彩。",12,false,Muted));
         columns.Children.Add(Card(left));
         var right=new StackPanel();title.FontSize=22;title.FontWeight=FontWeights.SemiBold;right.Children.Add(title);
         detail.Foreground=Muted;detail.TextWrapping=TextWrapping.Wrap;detail.Margin=new Thickness(0,4,0,14);right.Children.Add(detail);
         var selector=new DockPanel{Margin=new Thickness(0,0,0,10)};selector.Children.Add(T("色彩通道",14,true));
-        foreach(var s in new[]{"全部 RGB","红色 R","绿色 G","蓝色 B"})channel.Items.Add(s);channel.SelectedIndex=0;channel.Width=150;channel.Margin=new Thickness(12,0,0,0);channel.SelectionChanged+=(_,_)=>{if(!building)Render();};selector.Children.Add(channel);right.Children.Add(selector);
-        right.Children.Add(controls);
+        foreach(var s in new[]{"全部 RGB","红色 R","绿色 G","蓝色 B"})channel.Items.Add(s);channel.SelectedIndex=channelIndex;channel.Width=150;channel.Margin=new Thickness(12,0,0,0);selector.Children.Add(channel);right.Children.Add(selector);
+        right.Children.Add(current.Controls);
         right.Children.Add(T("灰阶与色彩预览",13,true));
-        swatches.Height=38;swatches.Margin=new Thickness(0,8,0,0);right.Children.Add(swatches);
+        var gray = new LinearGradientBrush(Colors.Black, Colors.White, new Point(0, 0), new Point(1, 0));
+        gray.Freeze();
+        right.Children.Add(new Border{Height=38, Margin=new Thickness(0,8,0,0), Background=gray});
         var colors=new UniformGrid{Rows=1,Columns=6,Height=24,Margin=new Thickness(0,3,0,0)};foreach(var c in new[]{"#CC3333","#D5BC3A","#38B870","#40BEC4","#3769DA","#B24BCC"})colors.Children.Add(new Border{Background=B(c)});right.Children.Add(colors);
         right.Children.Add(T("色带用于肉眼对比；滑块直接更改系统输出。HDR、镜像输出及其他校色软件可能干扰结果。",12,false,Muted));
         var sc=new ScrollViewer{Content=Card(right),VerticalScrollBarVisibility=ScrollBarVisibility.Auto};Grid.SetColumn(sc,2);columns.Children.Add(sc);
-
-        SourceInitialized+=(_,_)=>{source=(HwndSource)PresentationSource.FromVisual(this);source.AddHook(WndProc);if(!RegisterKeys(settings))status.Text="快捷键未注册：存在冲突，请打开快捷键设置。";};
-        Closing+=(_,e)=>{if(!exiting){e.Cancel=true;HideToTray();return;}CancelPreview();if(!RestoreAll()&&MessageBox.Show("部分屏幕未能恢复。仍要退出吗？","MultiGamma",MessageBoxButton.YesNo,MessageBoxImage.Warning)!=MessageBoxResult.Yes){e.Cancel=true;exiting=false;}}; StateChanged+=(_,_)=>{if(WindowState==WindowState.Minimized)HideToTray();};
-        Closed+=(_,_)=>{Unregister();source?.RemoveHook(WndProc);if(tray!=null){tray.Visible=false;tray.Dispose();}trayIcon?.Dispose();};
-        Refresh();
-        Loaded+=(_,_)=>{SetupTray();CheckRecovery();};
+        UpdateDisplayList(current);
+        list.SelectionChanged += (_, _) => {
+            if (view == current && !building) SelectDisplay(list.SelectedIndex);
+        };
+        channel.SelectionChanged += (_, _) => {
+            if (view != current || building) return;
+            channelIndex = channel.SelectedIndex;
+            Render();
+        };
+        Render();
     }
     static TextBlock T(string text,double size=14,bool bold=false,Brush? color=null)=>new(){Text=text,FontSize=size,FontWeight=bold?FontWeights.SemiBold:FontWeights.Normal,Foreground=color??White,TextWrapping=TextWrapping.Wrap,Margin=new Thickness(0,3,0,3)};
     static Border Card(UIElement child)=>new(){Background=Panel,BorderBrush=Line,BorderThickness=new Thickness(1),CornerRadius=new CornerRadius(12),Padding=new Thickness(16),Child=child};
@@ -123,13 +158,34 @@ internal sealed class MainWindow : Window {
     bool SameTopology()=>Display.List().Select(m=>m.Device+"|"+m.Id).OrderBy(x=>x).SequenceEqual(monitors.Select(m=>m.Device+"|"+m.Id).OrderBy(x=>x));
     void Refresh(){
         if(pending!=null)CancelPreview();if(original.Count>0&&!RestoreAll())return;
-        applied.Clear();monitors=Display.List();list.ItemsSource=null;list.ItemsSource=monitors;
-        list.ItemTemplate=null;
+        if (queuedMonitor != null) Debounced(null, EventArgs.Empty);
+        applied.Clear();
+        monitors = Display.List();
+        selectedIndex = monitors.Count == 0 ? -1 : Math.Max(0, monitors.FindIndex(m => m.Primary));
+        if (view is { } current) UpdateDisplayList(current);
+        Render();
+        StatusText=$"检测到 {monitors.Count} 块显示器 · "+(nv.Available?"NVIDIA NVAPI 已加载":"通用 Windows LUT 模式");
+    }
+    void UpdateDisplayList(MainView current){
+        var list = current.Displays;
+        building = true;
         var template=new DataTemplate(typeof(MonitorInfo));var f=new FrameworkElementFactory(typeof(StackPanel));f.SetValue(StackPanel.MarginProperty,new Thickness(6,5,6,5));
         foreach(var prop in new[]{"Name","Device","Width"}){var el=new FrameworkElementFactory(typeof(TextBlock));el.SetBinding(TextBlock.TextProperty,new System.Windows.Data.Binding(prop){StringFormat=prop=="Width"?"宽度 {0} px":null});el.SetValue(TextBlock.ForegroundProperty,White);el.SetValue(TextBlock.FontSizeProperty,prop=="Name"?15.0:11.0);f.AppendChild(el);}template.VisualTree=f;
-        list.ClearValue(ItemsControl.DisplayMemberPathProperty);list.ItemTemplate=template;
-        if(monitors.Count>0)list.SelectedIndex=Math.Max(0,monitors.FindIndex(m=>m.Primary));else Render();
-        status.Text=$"检测到 {monitors.Count} 块显示器 · "+(nv.Available?"NVIDIA NVAPI 已加载":"通用 Windows LUT 模式");
+        list.ItemTemplate = template;
+        list.ItemsSource = monitors;
+        list.SelectedIndex = selectedIndex;
+        building = false;
+    }
+    void SelectDisplay(int index){
+        if (queuedMonitor != null) Debounced(null, EventArgs.Empty);
+        CancelPreview();
+        selectedIndex = index;
+        if (view is { } current) {
+            building = true;
+            current.Displays.SelectedIndex = index;
+            building = false;
+        }
+        Render();
     }
     ColorProfile Draft(MonitorInfo m){
         if(!drafts.TryGetValue(m.Id,out var p)){
@@ -138,34 +194,33 @@ internal sealed class MainWindow : Window {
         }return p;
     }
     void Render(){
+        if (view is not { } currentView) return;
+        var controls = currentView.Controls;
+        var title = currentView.Title;
+        var detail = currentView.Detail;
         building=true;controls.Children.Clear();
-        if(Selected is not MonitorInfo m){title.Text="没有可用显示器";building=false;return;}
+        if(Selected is not MonitorInfo m){title.Text="没有可用显示器";detail.Text="";building=false;return;}
         var profile=Draft(m);var h=Handle(m);var dvc=nv.ReadDvc(h);var hue=nv.ReadHue(h);bool lut=Display.Usable(Display.Read(m.Device));
         title.Text=m.Name+(m.Primary?"  ·  主屏":"");detail.Text=$"{m.Width} × {m.Height}  |  {m.Device}  |  "+(lut?"LUT 可读取":"LUT 不可用")+"  |  "+(dvc!=null?"数字亮丽可读取":"无数字亮丽接口");
-        int[] indices=channel.SelectedIndex<=0?[0,1,2]:[channel.SelectedIndex-1];
+        int[] indices=channelIndex<=0?[0,1,2]:[channelIndex-1];
         void Add(string label,double[] a,double min,double max,double step,string format){
-            var v=a[indices[0]];SliderRow(label,min,max,v,step,format,lut,w=>{foreach(int i in indices)a[i]=w;UpdateSwatches();LiveUpdate();});
+            var v=a[indices[0]];SliderRow(controls, label,min,max,v,step,format,lut,w=>{foreach(int i in indices)a[i]=w;LiveUpdate();});
         }
         Add("Gamma",profile.Gamma,.6,1.8,.01,"0.00");Add("亮度",profile.Brightness,40,160,1,"0");Add("对比度",profile.Contrast,70,130,1,"0");Add("通道增益",profile.Gain,70,115,1,"0");
-        if(dvc is NvBackend.DvcInfo dv){int current=profile.Vibrance??dv.Current;SliderRow("数字亮丽 / 饱和度",dv.Min,dv.Max,Math.Clamp(current,dv.Min,dv.Max),1,"0",true,w=>{profile.Vibrance=(int)w;LiveUpdate();});}
+        if(dvc is NvBackend.DvcInfo dv){int current=profile.Vibrance??dv.Current;SliderRow(controls, "数字亮丽 / 饱和度",dv.Min,dv.Max,Math.Clamp(current,dv.Min,dv.Max),1,"0",true,w=>{profile.Vibrance=(int)w;LiveUpdate();});}
         else controls.Children.Add(T("数字亮丽：驱动未开放或未检测到支持。",12,false,Muted));
-        if(hue!=null)SliderRow("色调 °",0,359,Math.Clamp(profile.Hue??0,0,359),1,"0",true,w=>{profile.Hue=(int)w;LiveUpdate();});
+        if(hue!=null)SliderRow(controls, "色调 °",0,359,Math.Clamp(profile.Hue??0,0,359),1,"0",true,w=>{profile.Hue=(int)w;LiveUpdate();});
         else controls.Children.Add(T("色调：驱动未开放或未检测到支持。",12,false,Muted));
         controls.Children.Add(Button("恢复当前屏幕",()=>ExecuteBinding(new HotkeyBinding("恢复","Default",m.Id,0))));
-        UpdateSwatches();building=false;
+        building=false;
     }
-    void SliderRow(string label,double min,double max,double val,double step,string fmt,bool enabled,Action<double> change){
+    void SliderRow(StackPanel controls, string label,double min,double max,double val,double step,string fmt,bool enabled,Action<double> change){
         var head=new DockPanel();head.Children.Add(T(label,14,true));
         var current=T(val.ToString(fmt),14,false,Accent);current.HorizontalAlignment=HorizontalAlignment.Right;head.Children.Add(current);controls.Children.Add(head);
         var s=new Slider{Minimum=min,Maximum=max,Value=Math.Clamp(val,min,max),TickFrequency=step,IsSnapToTickEnabled=true,IsEnabled=enabled,Margin=new Thickness(0,1,0,12),Foreground=Accent};
         s.ValueChanged+=(_,e)=>{current.Text=e.NewValue.ToString(fmt);if(!building)change(e.NewValue);};controls.Children.Add(s);
     }
-    void UpdateSwatches(){
-        if(Selected is not MonitorInfo m)return;
-        var g=new LinearGradientBrush{StartPoint=new Point(0,0),EndPoint=new Point(1,0)};
-        for(int i=0;i<=255;i+=5)g.GradientStops.Add(new GradientStop(Color.FromRgb((byte)i,(byte)i,(byte)i),i/255.0));swatches.Background=g;
-    }
-    void SaveProfile(){if(Selected is not MonitorInfo m)return;settings.Profiles[m.Id]=Draft(m).Copy();try{settings.Save();status.Text="已保存当前屏幕配置（下次打开不会自动应用）。";}catch(Exception e){status.Text="保存失败："+e.Message;}}
+    void SaveProfile(){if(Selected is not MonitorInfo m)return;settings.Profiles[m.Id]=Draft(m).Copy();try{settings.Save();StatusText="已保存当前屏幕配置（下次打开不会自动应用）。";}catch(Exception e){StatusText="保存失败："+e.Message;}}
     bool RestoreSnapshot(Snapshot s){
         var current=Display.List().FirstOrDefault(x=>x.Id==s.Monitor.Id&&x.Device==s.Monitor.Device);
         if(current==null)return false;
@@ -205,16 +260,16 @@ internal sealed class MainWindow : Window {
         if(m!=null&&p!=null)CommitProfile(m,p,"实时调整",false);
     }
     void ClearQueued(){debounce?.Stop();queuedMonitor=null;queuedProfile=null;}
-    void CancelPreview(){if(pending==null)return;bool ok=RestoreSet(pending);pending=null;status.Text=ok?"已恢复操作前状态。":"部分参数未能恢复，请点击恢复全部或在显卡面板中重置。";}
+    void CancelPreview(){if(pending==null)return;bool ok=RestoreSet(pending);pending=null;StatusText=ok?"已恢复操作前状态。":"部分参数未能恢复，请点击恢复全部或在显卡面板中重置。";}
     bool RestoreAll(){
         ClearQueued();CancelPreview();bool hadOriginal=original.Count>0;bool ok=!hadOriginal||RestoreSet(original);
         if(ok){
             original.Clear();applied.Clear();foreach(var m in monitors){var h=Handle(m);drafts[m.Id]=new ColorProfile{Vibrance=nv.ReadDvc(h)?.Current,Hue=(int?)nv.ReadHue(h)?.Current};}
             if(hadOriginal){try{File.Delete(journal);}catch{}}Render();
         }
-        status.Text=ok?"已恢复所有屏幕的原始色彩。":"部分屏幕未能恢复，请检查连接后重试。";return ok;
+        StatusText=ok?"已恢复所有屏幕的原始色彩。":"部分屏幕未能恢复，请检查连接后重试。";return ok;
     }
-    void CheckRecovery(){if(!File.Exists(journal))return;try{var data=JsonSerializer.Deserialize<Dictionary<string,Snapshot>>(File.ReadAllText(journal));if(data==null||data.Count==0)return;if(MessageBox.Show("检测到上一次未正常退出的色彩恢复记录。是否恢复原始参数？","MultiGamma",MessageBoxButton.YesNo,MessageBoxImage.Warning)==MessageBoxResult.Yes){foreach(var pair in data)original[pair.Key]=pair.Value;RestoreAll();}else{status.Text="未自动恢复上次记录。只有主动调色才会更改屏幕。";}}catch(Exception e){status.Text="恢复记录读取失败："+e.Message;}}
+    void CheckRecovery(){if(!File.Exists(journal))return;try{var data=JsonSerializer.Deserialize<Dictionary<string,Snapshot>>(File.ReadAllText(journal));if(data==null||data.Count==0)return;if(MessageBox.Show("检测到上一次未正常退出的色彩恢复记录。是否恢复原始参数？","MultiGamma",MessageBoxButton.YesNo,MessageBoxImage.Warning)==MessageBoxResult.Yes){foreach(var pair in data)original[pair.Key]=pair.Value;RestoreAll();}else{StatusText="未自动恢复上次记录。只有主动调色才会更改屏幕。";}}catch(Exception e){StatusText="恢复记录读取失败："+e.Message;}}
     void Identify(){
         if(Selected is not MonitorInfo m)return;
         var w=new Window{Width=260,Height=155,WindowStyle=WindowStyle.None,ResizeMode=ResizeMode.NoResize,Topmost=true,ShowInTaskbar=false,WindowStartupLocation=WindowStartupLocation.Manual,Background=B("#143B54"),Content=new TextBlock{Text=(monitors.IndexOf(m)+1).ToString(),FontSize=90,Foreground=White,HorizontalAlignment=HorizontalAlignment.Center,VerticalAlignment=VerticalAlignment.Center}};
@@ -244,20 +299,20 @@ internal sealed class MainWindow : Window {
         return true;
     }
     IntPtr WndProc(IntPtr hwnd,int msg,IntPtr wp,IntPtr lp,ref bool handled){
-        if(msg==0x0312&&registered.TryGetValue(wp.ToInt32(),out var b)){handled=true;try{ExecuteBinding(b);}catch(Exception e){status.Text="快捷键操作失败："+e.Message;Notify(status.Text);}}
+        if(msg==0x0312&&registered.TryGetValue(wp.ToInt32(),out var b)){handled=true;try{ExecuteBinding(b);}catch(Exception e){StatusText="快捷键操作失败："+e.Message;Notify(StatusText);}}
         return IntPtr.Zero;
     }
-    void Notify(string message){status.Text=message;}
+    void Notify(string message){StatusText=message;}
     void ExecuteBinding(HotkeyBinding b){
         if(b.Action=="Preview"||b.Action=="Apply"){if(Selected is MonitorInfo am)CommitProfile(am,Draft(am).Copy(),"应用",true);return;}
-        if(b.Action=="RestoreAll"){RestoreAll();Notify(status.Text);return;}
-        if(b.Action=="Next"){if(monitors.Count>0)list.SelectedIndex=(list.SelectedIndex+1)%monitors.Count;return;}
+        if(b.Action=="RestoreAll"){RestoreAll();Notify(StatusText);return;}
+        if(b.Action=="Next"){if(monitors.Count>0)SelectDisplay((selectedIndex+1)%monitors.Count);return;}
         var m=b.Target switch{"Selected"=>Selected,"Primary"=>monitors.FirstOrDefault(x=>x.Primary),_=>monitors.FirstOrDefault(x=>x.Id==b.Target)};
-        if(m==null||!SameTopology()){Notify("目标显示器不在线，请刷新显示器。");status.Text="目标显示器不在线，请刷新显示器。";return;}
+        if(m==null||!SameTopology()){Notify("目标显示器不在线，请刷新显示器。");StatusText="目标显示器不在线，请刷新显示器。";return;}
         ClearQueued();CancelPreview();
         var last=applied.TryGetValue(m.Id,out var active)?active.Copy():new ColorProfile{Vibrance=nv.ReadDvc(Handle(m))?.Current,Hue=(int?)nv.ReadHue(Handle(m))?.Current};
         var next=last.Copy();
-        if(b.Action=="Profile"){if(b.Profile==null||!b.Profile.Valid()){status.Text="该快捷键没有有效的色彩快照。";Notify(status.Text);return;}next=b.Profile.Copy();}else if(b.Action=="Default"){
+        if(b.Action=="Profile"){if(b.Profile==null||!b.Profile.Valid()){StatusText="该快捷键没有有效的色彩快照。";Notify(StatusText);return;}next=b.Profile.Copy();}else if(b.Action=="Default"){
             next=new ColorProfile{Vibrance=original.TryGetValue(m.Id,out var orig)?orig.Dvc:last.Vibrance,Hue=original.TryGetValue(m.Id,out orig)?orig.Hue:last.Hue};
         }else{
             var v=b.Value;if(!double.IsFinite(v))return;
@@ -274,21 +329,21 @@ internal sealed class MainWindow : Window {
         CommitProfile(m,next,b.Key,true);
     }
     void CommitProfile(MonitorInfo m,ColorProfile next,string label,bool updateUI){
-        if(!SameTopology()||!monitors.Any(x=>x.Id==m.Id)){status.Text="屏幕拓扑已变化，请刷新。";Notify(status.Text);return;}
-        if(!Display.Usable(Display.Read(m.Device))){status.Text="此屏幕无法读取 LUT，未执行调色。";Notify(status.Text);return;}
+        if(!SameTopology()||!monitors.Any(x=>x.Id==m.Id)){StatusText="屏幕拓扑已变化，请刷新。";Notify(StatusText);return;}
+        if(!Display.Usable(Display.Read(m.Device))){StatusText="此屏幕无法读取 LUT，未执行调色。";Notify(StatusText);return;}
         ClearQueued();CancelPreview();
         var old=applied.TryGetValue(m.Id,out var curr)?curr.Copy():new ColorProfile{Vibrance=nv.ReadDvc(Handle(m))?.Current,Hue=(int?)nv.ReadHue(Handle(m))?.Current};
         pending=monitors.ToDictionary(x=>x.Id,Capture);foreach(var pair in pending)original.TryAdd(pair.Key,pair.Value);
         try{
             Directory.CreateDirectory(Settings.Folder);File.WriteAllText(journal+".tmp",JsonSerializer.Serialize(original));File.Move(journal+".tmp",journal,true);
-        }catch(Exception e){pending=null;status.Text="无法保存安全恢复记录，未修改屏幕："+e.Message;Notify(status.Text);return;}
+        }catch(Exception e){pending=null;StatusText="无法保存安全恢复记录，未修改屏幕："+e.Message;Notify(StatusText);return;}
         var draft=drafts.TryGetValue(m.Id,out var d)?d:null;drafts[m.Id]=next;
         bool ok=false;
         try{ok=Apply(m);}catch{ok=false;}
-        if(!ok){CancelPreview();drafts[m.Id]=old;status.Text="调色未通过驱动读回检查，已尝试回滚。";Notify(status.Text);if(Selected?.Id==m.Id)Render();return;}
+        if(!ok){CancelPreview();drafts[m.Id]=old;StatusText="调色未通过驱动读回检查，已尝试回滚。";Notify(StatusText);if(Selected?.Id==m.Id)Render();return;}
         pending=null;applied[m.Id]=next.Copy();
         if(!updateUI&&draft!=null)drafts[m.Id]=draft; // existing slider handlers keep their profile references
-        status.Text=$"{label} · {m.Name} ({m.Device}) · 亮度 {next.Brightness[0]:0} / Gamma {next.Gamma[0]:0.00}";
+        StatusText=$"{label} · {m.Name} ({m.Device}) · 亮度 {next.Brightness[0]:0} / Gamma {next.Gamma[0]:0.00}";
         if(updateUI&&Selected?.Id==m.Id)Render();
     }
     MonitorInfo? ResolveTarget(string target)=>target=="Selected"?Selected:target=="Primary"?monitors.FirstOrDefault(x=>x.Primary):monitors.FirstOrDefault(x=>x.Id==target);
@@ -303,8 +358,8 @@ internal sealed class MainWindow : Window {
     }
     void BindCurrentEffect(){
         if(queuedMonitor!=null)Debounced(null,EventArgs.Empty);
-        if(Selected is not MonitorInfo m||!SameTopology()){status.Text="请先选择在线显示器。";return;}
-        if(!Display.Usable(Display.Read(m.Device))){status.Text="该显示器的 LUT 不可读取，无法捕获当前效果。";return;}
+        if(Selected is not MonitorInfo m||!SameTopology()){StatusText="请先选择在线显示器。";return;}
+        if(!Display.Usable(Display.Read(m.Device))){StatusText="该显示器的 LUT 不可读取，无法捕获当前效果。";return;}
         var snapshot=SnapshotEffect(m);
         Unregister();
         var w=new Window{Owner=this,Title="绑定当前色彩效果",Width=480,SizeToContent=SizeToContent.Height,WindowStartupLocation=WindowStartupLocation.CenterOwner,Background=Bg,Foreground=White,ResizeMode=ResizeMode.NoResize};
@@ -325,10 +380,10 @@ internal sealed class MainWindow : Window {
             if(i>=0)next[i]=b;else next.Add(b);
             if(!RegisterKeys(new Settings{Bindings=next})){MessageBox.Show(w,$"快捷键 {registrationError} 已占用或无效。","快捷键冲突");return;}
             var previous=settings.Bindings;settings.Bindings=next;
-            try{settings.Save();status.Text=$"{b.Key} 已绑定屏幕 {monitors.IndexOf(m)+1} 的完整色彩效果。";w.DialogResult=true;}catch(Exception e){settings.Bindings=previous;Unregister();MessageBox.Show(w,e.Message);}
+            try{settings.Save();StatusText=$"{b.Key} 已绑定屏幕 {monitors.IndexOf(m)+1} 的完整色彩效果。";w.DialogResult=true;}catch(Exception e){settings.Bindings=previous;Unregister();MessageBox.Show(w,e.Message);}
         }));
         row.Children.Add(Button("取消",()=>w.DialogResult=false));w.Loaded+=(_,_)=>key.Focus();
-        w.ShowDialog();if(!RegisterKeys(settings))status.Text=$"快捷键 {registrationError} 未注册：请检查冲突。";
+        w.ShowDialog();if(!RegisterKeys(settings))StatusText=$"快捷键 {registrationError} 未注册：请检查冲突。";
     }
     void SetupTray(){
         if(tray!=null)return;
@@ -337,14 +392,29 @@ internal sealed class MainWindow : Window {
         tray=new System.Windows.Forms.NotifyIcon{Icon=trayIcon,Text="MultiGamma 多屏调色",Visible=true};
         var menu=new System.Windows.Forms.ContextMenuStrip();
         menu.Items.Add("打开 MultiGamma",null,(_,_)=>Dispatcher.Invoke(ShowWindow));
-        menu.Items.Add("恢复所有屏幕",null,(_,_)=>Dispatcher.Invoke(()=>{RestoreAll();Notify(status.Text);}));
+        menu.Items.Add("恢复所有屏幕",null,(_,_)=>Dispatcher.Invoke(()=>{RestoreAll();Notify(StatusText);}));
         menu.Items.Add("快捷键设置",null,(_,_)=>Dispatcher.Invoke(()=>{ShowWindow();HotkeyDialog();}));
         menu.Items.Add(new System.Windows.Forms.ToolStripSeparator());
         menu.Items.Add("退出（恢复原始色彩）",null,(_,_)=>Dispatcher.Invoke(()=>{exiting=true;Close();}));
         tray.ContextMenuStrip=menu;tray.DoubleClick+=(_,_)=>Dispatcher.Invoke(ShowWindow);
     }
-    internal void ShowWindow(){Show();WindowState=WindowState.Normal;Activate();}
-    void HideToTray(){CancelPreview();SetupTray();Hide();}
+    internal void ShowWindow(){
+        if (view == null) BuildView();
+        WindowState = WindowState.Normal;
+        Show();
+        Activate();
+    }
+    void HideToTray(){
+        CancelPreview();
+        SetupTray();
+        Hide();
+        ReleaseView();
+    }
+    void ReleaseView(){
+        FocusManager.SetFocusedElement(this, null);
+        view = null;
+        Content = null;
+    }
     static readonly (string Id,string Label)[] Actions=[
         ("Profile","捕获完整色彩效果"),
         ("BrightnessPreset","亮度预设（相对默认值）"),("BrightnessDelta","亮度增减（每次按键）"),
@@ -398,7 +468,7 @@ internal sealed class MainWindow : Window {
         saveRow.Children.Add(Button("保存并启用",()=>{var test=new Settings{Bindings=bindings.ToList()};if(!RegisterKeys(test)){MessageBox.Show(w,$"快捷键 {registrationError} 已占用或无效。","快捷键冲突");return;}var old=settings.Bindings;settings.Bindings=test.Bindings;try{settings.Save();w.DialogResult=true;}catch(Exception e){settings.Bindings=old;Unregister();MessageBox.Show(w,e.Message);}}));
         saveRow.Children.Add(Button("取消",()=>w.DialogResult=false));bottom.Children.Add(saveRow);DockPanel.SetDock(bottom,Dock.Bottom);root.Children.Add(bottom);
         var center=new DockPanel();var listHead=new DockPanel();listHead.Children.Add(T("已绑定的快捷键",17,true));var clear=Button("清空",()=>{if(MessageBox.Show(w,"清空全部快捷键？保存后才生效。","确认",MessageBoxButton.YesNo)==MessageBoxResult.Yes){bindings.Clear();RefreshRows();}});clear.HorizontalAlignment=HorizontalAlignment.Right;listHead.Children.Add(clear);DockPanel.SetDock(listHead,Dock.Top);center.Children.Add(listHead);center.Children.Add(listBox);root.Children.Add(center);RefreshRows();Hint();
-        w.ShowDialog();if(!RegisterKeys(settings))status.Text=$"快捷键 {registrationError} 未注册：请检查冲突。";
+        w.ShowDialog();if(!RegisterKeys(settings))StatusText=$"快捷键 {registrationError} 未注册：请检查冲突。";
     }
 }
 
