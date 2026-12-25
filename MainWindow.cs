@@ -6,6 +6,7 @@ using System.Text.Json;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Media;
+using System.Windows.Media.Imaging;
 using System.Windows.Input;
 using System.Windows.Interop;
 using System.Windows.Threading;
@@ -32,6 +33,8 @@ public static class Program {
 }
 internal sealed record Snapshot(MonitorInfo Monitor,ushort[]? Ramp,int? Dvc,int? Hue);
 internal sealed class MainWindow : Window {
+    static readonly Uri AppIconUri = new("pack://application:,,,/MultiGamma.ico");
+    System.Drawing.Icon? trayIcon;
     readonly NvBackend nv=new(); readonly Settings settings=Settings.Read();
     List<MonitorInfo> monitors=new(); readonly Dictionary<string,ColorProfile> drafts=new(); readonly Dictionary<string,ColorProfile> applied=new();
     readonly Dictionary<string,Snapshot> original=new(); Dictionary<string,Snapshot>? pending;
@@ -45,6 +48,7 @@ internal sealed class MainWindow : Window {
     public MainWindow(){
         Title="MultiGamma · 多屏色彩控制";Width=1000;Height=780;MinWidth=860;MinHeight=640;Background=Bg;Foreground=White;FontFamily=new FontFamily("Microsoft YaHei UI");
         WindowStartupLocation=WindowStartupLocation.CenterScreen;
+        Icon = BitmapFrame.Create(AppIconUri);
         var root=new DockPanel{Margin=new Thickness(24)};Content=root;
         var heading=new StackPanel{Margin=new Thickness(0,0,0,18)};
         heading.Children.Add(T("MultiGamma",30,true));heading.Children.Add(T("多屏幕色彩控制  /  SDR 调色原型",13,false,Muted));DockPanel.SetDock(heading,Dock.Top);root.Children.Add(heading);
@@ -75,7 +79,7 @@ internal sealed class MainWindow : Window {
 
         SourceInitialized+=(_,_)=>{source=(HwndSource)PresentationSource.FromVisual(this);source.AddHook(WndProc);if(!RegisterKeys(settings))status.Text="快捷键未注册：存在冲突，请打开快捷键设置。";};
         Closing+=(_,e)=>{if(!exiting){e.Cancel=true;HideToTray();return;}CancelPreview();if(!RestoreAll()&&MessageBox.Show("部分屏幕未能恢复。仍要退出吗？","MultiGamma",MessageBoxButton.YesNo,MessageBoxImage.Warning)!=MessageBoxResult.Yes){e.Cancel=true;exiting=false;}}; StateChanged+=(_,_)=>{if(WindowState==WindowState.Minimized)HideToTray();};
-        Closed+=(_,_)=>{Unregister();source?.RemoveHook(WndProc);if(tray!=null){tray.Visible=false;tray.Dispose();}};
+        Closed+=(_,_)=>{Unregister();source?.RemoveHook(WndProc);if(tray!=null){tray.Visible=false;tray.Dispose();}trayIcon?.Dispose();};
         Refresh();
         Loaded+=(_,_)=>{SetupTray();CheckRecovery();};
     }
@@ -299,7 +303,9 @@ internal sealed class MainWindow : Window {
     }
     void SetupTray(){
         if(tray!=null)return;
-        tray=new System.Windows.Forms.NotifyIcon{Icon=System.Drawing.SystemIcons.Application,Text="MultiGamma 多屏调色",Visible=true};
+        using var iconStream = Application.GetResourceStream(AppIconUri).Stream;
+        trayIcon = new System.Drawing.Icon(iconStream, System.Windows.Forms.SystemInformation.SmallIconSize);
+        tray=new System.Windows.Forms.NotifyIcon{Icon=trayIcon,Text="MultiGamma 多屏调色",Visible=true};
         var menu=new System.Windows.Forms.ContextMenuStrip();
         menu.Items.Add("打开 MultiGamma",null,(_,_)=>Dispatcher.Invoke(ShowWindow));
         menu.Items.Add("恢复所有屏幕",null,(_,_)=>Dispatcher.Invoke(()=>{RestoreAll();Notify(status.Text);}));
