@@ -1,0 +1,14 @@
+# Build output
+bin/
+obj/
+.vs/
+*.user
+*.suo
+*.userprefs
+# Editors
+.idea/
+.vscode/
+# Local archives and runtime state
+*.zip
+settings.json
+recovery.json
